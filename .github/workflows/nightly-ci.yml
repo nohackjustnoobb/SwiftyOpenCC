@@ -1,0 +1,146 @@
+name: Nightly CI
+
+on:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+
+concurrency: nightly-opencc
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test latest OpenCC release
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      base: ${{ steps.update.outputs.base }}
+      commit: ${{ steps.update.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+          fetch-tags: true
+          submodules: true
+          persist-credentials: false
+
+      - name: Check for a new stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          upstream_tag=$(gh api repos/BYVoid/OpenCC/releases/latest --jq .tag_name)
+          version=${upstream_tag#ver.}
+          version=${version#v}
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Unexpected OpenCC release tag: $upstream_tag"
+            exit 1
+          fi
+
+          tag="v$version"
+          if git show-ref --verify --quiet "refs/tags/$tag" ||
+             git show-ref --verify --quiet "refs/tags/$version"; then
+            echo "OpenCC $version already has a SwiftyOpenCC tag."
+            exit 0
+          fi
+
+          echo "upstream_tag=$upstream_tag" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the upstream release
+        id: update
+        if: steps.release.outputs.tag != ''
+        env:
+          UPSTREAM_TAG: ${{ steps.release.outputs.upstream_tag }}
+        run: |
+          git -C OpenCC fetch --no-tags origin "refs/tags/$UPSTREAM_TAG"
+          commit=$(git -C OpenCC rev-parse 'FETCH_HEAD^{commit}')
+          git -C OpenCC checkout --detach "$commit"
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Refresh and validate the Swift package manifest
+        if: steps.release.outputs.tag != ''
+        run: |
+          python3 .github/scripts/update-package-manifest.py
+          # SwiftPM reads a dependency manifest before checking out its source tree.
+          manifest_dir=$(mktemp -d "$RUNNER_TEMP/swiftyopencc-manifest.XXXXXX")
+          cp Package.swift "$manifest_dir/"
+          swift package --package-path "$manifest_dir" dump-package > /dev/null
+
+      - name: Regenerate bundled dictionaries
+        if: steps.release.outputs.tag != ''
+        run: |
+          build_dir="$RUNNER_TEMP/opencc-build"
+          cmake -S OpenCC -B "$build_dir" -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_OPENCC_JIEBA_PLUGIN=OFF
+          cmake --build "$build_dir" --target Dictionaries --parallel 4
+
+          # The Swift wrapper uses one phrase dictionary for segmentation.
+          # Merge upstream's regional phrases into it, keeping primary entries on duplicate keys.
+          regional_phrases="$build_dir/data/STPhrases_GeneratedFromRegionalPhrases.txt"
+          if [[ -f "$regional_phrases" ]]; then
+            LC_ALL=C sort -s -u -t $'\t' -k1,1 \
+              OpenCC/data/dictionary/STPhrases.txt "$regional_phrases" \
+              > "$build_dir/swifty-st-phrases.txt"
+            "$build_dir/src/tools/opencc_dict" --from text --to ocd2 \
+              --input "$build_dir/swifty-st-phrases.txt" \
+              --output "$build_dir/data/STPhrases.ocd2"
+          fi
+
+          for dictionary in Sources/OpenCC/Dictionary/*.ocd2; do
+            cp "$build_dir/data/${dictionary##*/}" "$dictionary"
+          done
+
+      - name: Run Swift tests
+        if: steps.release.outputs.tag != ''
+        run: swift test
+
+      - uses: actions/upload-artifact@v7
+        if: steps.release.outputs.tag != ''
+        with:
+          name: opencc-update
+          path: |
+            Package.swift
+            Sources/OpenCC/Dictionary/*.ocd2
+          if-no-files-found: error
+
+  publish:
+    name: Publish the tested commit and tag
+    needs: test
+    if: needs.test.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.test.outputs.base }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: opencc-update
+          path: ${{ runner.temp }}/opencc-update
+
+      - name: Push the default branch and version tag
+        env:
+          OPENCC_COMMIT: ${{ needs.test.outputs.commit }}
+          VERSION_TAG: ${{ needs.test.outputs.tag }}
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          update_dir="$RUNNER_TEMP/opencc-update"
+          cp "$update_dir/Package.swift" Package.swift
+          cp "$update_dir"/Sources/OpenCC/Dictionary/*.ocd2 Sources/OpenCC/Dictionary/
+          git update-index --cacheinfo "160000,$OPENCC_COMMIT,OpenCC"
+          git add -- Package.swift Sources/OpenCC/Dictionary
+          if ! git diff --cached --quiet; then
+            git commit -m "Update OpenCC to ${VERSION_TAG#v}"
+          fi
+          git tag -a "$VERSION_TAG" -m "OpenCC ${VERSION_TAG#v}"
+          git push --atomic origin "HEAD:$TARGET_REF" "refs/tags/$VERSION_TAG"

@@ -14,7 +14,6 @@ extension ChineseConverter {
         case hkVariants
         case hkVariantsRev
         case hkVariantsRevPhrases
-        case jpVariants
         case stCharacters
         case stPhrases
         case tsCharacters
@@ -30,7 +29,6 @@ extension ChineseConverter {
             case .hkVariants: return "HKVariants"
             case .hkVariantsRev: return "HKVariantsRev"
             case .hkVariantsRevPhrases: return "HKVariantsRevPhrases"
-            case .jpVariants: return "JPVariants"
             case .stCharacters: return "STCharacters"
             case .stPhrases: return "STPhrases"
             case .tsCharacters: return "TSCharacters"

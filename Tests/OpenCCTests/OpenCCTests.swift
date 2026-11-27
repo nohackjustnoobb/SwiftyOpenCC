@@ -1,6 +1,7 @@
 import XCTest
 @testable import OpenCC
 
+// These fixtures preserve the conversion cases from OpenCC 1.1.2.
 let testCases: [(String, ChineseConverter.Options)] = [
     ("s2t", [.traditionalize]),
     ("t2s", [.simplify]),
@@ -54,7 +55,7 @@ class OpenCCTests: XCTestCase {
     
     func testConversionPerformance() throws {
         let cov = try converter(option: [.traditionalize, .twStandard, .twIdiom])
-        let url = Bundle.module.url(forResource: "zuozhuan", withExtension: "txt", subdirectory: "benchmark")!
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "zuozhuan", withExtension: "txt"))
         // 1.9 MB, 624k word
         let str = try String(contentsOf: url)
         measure {
